@@ -11,6 +11,7 @@ import Navigation from "@/components/Navigation";
 import DatabaseErrorScreen from "@/components/DatabaseErrorScreen";
 import Index from "./pages/Index";
 import ItemMaster from "./pages/ItemMaster";
+import ItemDetail from "./pages/ItemDetail";
 import Sales from "./pages/Sales";
 import NotFound from "./pages/NotFound";
 
@@ -40,6 +41,7 @@ function AppRoutes() {
       <Routes>
         <Route path="/" element={<Index />} />
         <Route path="/items" element={<ItemMaster />} />
+          <Route path="/items/:itemId" element={<ItemDetail />} />
         <Route path="/sales" element={<Sales />} />
         {/* ADD ALL CUSTOM ROUTES ABOVE THE CATCH-ALL "*" ROUTE */}
         <Route path="*" element={<NotFound />} />

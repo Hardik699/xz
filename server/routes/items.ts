@@ -57,13 +57,13 @@ export const handleGetAllItems: RequestHandler = async (_req, res) => {
           name: item.name,
           categoryId: item.categoryId.toString(),
           groupName: item.groupName,
-          basePrice: item.basePrice,
+          basePrice: item.basePrice || 0,
+          itemType: item.itemType,
           variations: variations.map((v: any) => ({
             _id: v._id?.toString(),
             itemId: v.itemId,
-            variationName: v.variationName,
-            areaType: v.areaType,
-            price: v.price,
+            weight: v.weight,
+            unit: v.unit,
             sapCode: v.sapCode,
           })),
           sapCodeCount: variations.length,
@@ -84,6 +84,58 @@ export const handleGetAllItems: RequestHandler = async (_req, res) => {
   }
 };
 
+export const handleGetItem: RequestHandler = async (req, res) => {
+  try {
+    const connectionError = getConnectionError();
+    if (connectionError) {
+      res.status(503).json({ error: 'Database not connected: ' + connectionError.message });
+      return;
+    }
+
+    const { itemId } = req.params;
+    if (!itemId) {
+      res.status(400).json({ error: 'Item ID is required' });
+      return;
+    }
+
+    const db = getDatabase();
+    const itemsCollection = db.collection('items');
+    const variationsCollection = db.collection('variations');
+    const categoriesCollection = db.collection('categories');
+
+    const item = await itemsCollection.findOne({ itemId });
+    if (!item) {
+      res.status(404).json({ error: 'Item not found' });
+      return;
+    }
+
+    const variations = await variationsCollection.find({ itemId: item.itemId }).toArray();
+    const category = await categoriesCollection.findOne({ _id: item.categoryId });
+
+    const response: ItemWithVariationsResponse = {
+      _id: item._id.toString(),
+      itemId: item.itemId,
+      name: item.name,
+      categoryId: item.categoryId.toString(),
+      groupName: item.groupName,
+      basePrice: item.basePrice || 0,
+      itemType: item.itemType,
+      variations: variations.map((v: any) => ({
+        _id: v._id?.toString(),
+        itemId: v.itemId,
+        weight: v.weight,
+        unit: v.unit,
+        sapCode: v.sapCode,
+      })),
+      sapCodeCount: variations.length,
+    };
+
+    res.json(response);
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to fetch item' });
+  }
+};
+
 export const handleUpdateItem: RequestHandler = async (req, res) => {
   try {
     const connectionError = getConnectionError();
@@ -95,10 +147,10 @@ export const handleUpdateItem: RequestHandler = async (req, res) => {
     }
 
     const { itemId } = req.params;
-    const { name, categoryName, basePrice, variations } = req.body as CreateItemRequest;
+    const { name, categoryName, itemType, variations } = req.body as CreateItemRequest;
 
     // Validation
-    if (!name || !categoryName || basePrice === undefined || !Array.isArray(variations)) {
+    if (!name || !categoryName || !itemType || !Array.isArray(variations)) {
       res.status(400).json({ error: 'Missing required fields' });
       return;
     }
@@ -122,6 +174,13 @@ export const handleUpdateItem: RequestHandler = async (req, res) => {
       category = { _id: insertResult.insertedId, name: categoryName.trim() };
     }
 
+    // Check for duplicate SAP codes
+    const sapCodes = new Set(variations.map(v => v.sapCode.trim()));
+    if (sapCodes.size !== variations.length) {
+      res.status(400).json({ error: 'SAP codes must be unique' });
+      return;
+    }
+
     // Update item
     await itemsCollection.updateOne(
       { itemId },
@@ -130,7 +189,7 @@ export const handleUpdateItem: RequestHandler = async (req, res) => {
           name: name.trim(),
           categoryId: category._id,
           groupName: categoryName.trim(),
-          basePrice: parseFloat(String(basePrice)),
+          itemType,
         },
       }
     );
@@ -141,9 +200,8 @@ export const handleUpdateItem: RequestHandler = async (req, res) => {
     // Create new variations
     const variationDocs = variations.map((v) => ({
       itemId,
-      variationName: v.variationName.trim(),
-      areaType: v.areaType,
-      price: parseFloat(String(v.price)),
+      weight: parseFloat(String(v.weight)),
+      unit: v.unit,
       sapCode: v.sapCode.trim(),
     }));
 
@@ -174,16 +232,23 @@ export const handleCreateItem: RequestHandler = async (req, res) => {
       return;
     }
 
-    const { name, categoryName, basePrice, variations } = req.body as CreateItemRequest;
+    const { name, categoryName, itemType, variations } = req.body as CreateItemRequest;
 
     // Validation
-    if (!name || !categoryName || basePrice === undefined || !Array.isArray(variations)) {
+    if (!name || !categoryName || !itemType || !Array.isArray(variations)) {
       res.status(400).json({ error: 'Missing required fields' });
       return;
     }
 
     if (variations.length === 0) {
       res.status(400).json({ error: 'At least one variation is required' });
+      return;
+    }
+
+    // Check for duplicate SAP codes
+    const sapCodes = new Set(variations.map(v => v.sapCode.trim()));
+    if (sapCodes.size !== variations.length) {
+      res.status(400).json({ error: 'SAP codes must be unique' });
       return;
     }
 
@@ -204,36 +269,24 @@ export const handleCreateItem: RequestHandler = async (req, res) => {
     // Generate next item ID
     const nextItemId = await getNextItemId(db);
 
-
     // Create item
     const itemResult = await itemsCollection.insertOne({
       itemId: nextItemId,
       name: name.trim(),
       categoryId: category._id,
       groupName: categoryName.trim(),
-      basePrice: parseFloat(String(basePrice)),
+      itemType,
     });
 
     // Create variations
     const variationDocs = variations.map((v) => ({
       itemId: nextItemId,
-      variationName: v.variationName.trim(),
-      areaType: v.areaType,
-      price: parseFloat(String(v.price)),
+      weight: parseFloat(String(v.weight)),
+      unit: v.unit,
       sapCode: v.sapCode.trim(),
     }));
 
     await variationsCollection.insertMany(variationDocs);
-
-    // Initialize sales_summary
-    const salesCollection = db.collection('sales_summary');
-    await salesCollection.insertOne({
-      itemId: nextItemId,
-      dineInQty: 0,
-      onlineQty: 0,
-      parcelQty: 0,
-      totalQty: 0,
-    });
 
     const response: CreateItemResponse = {
       success: true,
@@ -246,6 +299,52 @@ export const handleCreateItem: RequestHandler = async (req, res) => {
     res.status(500).json({
       success: false,
       error: error instanceof Error ? error.message : 'Failed to create item',
+    });
+  }
+}
+export const handleDeleteItem: RequestHandler = async (req, res) => {
+  try {
+    const connectionError = getConnectionError();
+    if (connectionError) {
+      res.status(503).json({
+        error: 'Database not connected: ' + connectionError.message,
+      });
+      return;
+    }
+
+    const { itemId } = req.params;
+
+    if (!itemId) {
+      res.status(400).json({ error: 'Item ID is required' });
+      return;
+    }
+
+    const db = getDatabase();
+    const itemsCollection = db.collection('items');
+    const variationsCollection = db.collection('variations');
+
+    // Delete item
+    const deleteItemResult = await itemsCollection.deleteOne({ itemId });
+
+    if (deleteItemResult.deletedCount === 0) {
+      res.status(404).json({ error: 'Item not found' });
+      return;
+    }
+
+    // Delete variations
+    await variationsCollection.deleteMany({ itemId });
+
+    const response: CreateItemResponse = {
+      success: true,
+      itemId,
+    };
+
+    res.json(response);
+  } catch (error) {
+    console.error('Error deleting item:', error);
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'Failed to delete item',
     });
   }
 };

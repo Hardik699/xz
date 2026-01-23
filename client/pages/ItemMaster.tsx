@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
-import { Plus, ChevronDown, Edit } from 'lucide-react';
+import { useEffect, useState, useRef } from 'react';
+import { Plus, ChevronDown, Edit, Trash2, Upload } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { useItems } from '@/hooks/useItems';
 import { useCategories } from '@/hooks/useCategories';
 import AddItemModal from '@/components/AddItemModal';
@@ -7,8 +8,9 @@ import EditItemModal from '@/components/EditItemModal';
 import { CreateItemRequest, ItemWithVariationsResponse } from '@shared/api';
 
 export default function ItemMaster() {
-  const { items, loading, error, fetchItems, createItem, updateItem } = useItems();
+  const { items, loading, error, fetchItems, createItem, updateItem, deleteItem } = useItems();
   const { fetchCategories } = useCategories();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<ItemWithVariationsResponse | null>(null);
@@ -47,6 +49,25 @@ export default function ItemMaster() {
     }
   };
 
+  const handleDeleteItem = async (itemId: string, itemName: string) => {
+    if (!window.confirm(`Are you sure you want to delete "${itemName}"? This action cannot be undone.`)) {
+      return;
+    }
+    try {
+      await deleteItem(itemId);
+    } catch (err) {
+      console.error('Failed to delete item:', err);
+    }
+  };
+
+  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    // Placeholder: actual server upload endpoint not implemented yet
+    alert('Upload feature not implemented yet.');
+    if (e.target) e.target.value = '';
+  };
+
   if (error && !items.length) {
     return (
       <div className="min-h-screen bg-gray-50 p-6">
@@ -69,12 +90,21 @@ export default function ItemMaster() {
             <h1 className="text-3xl font-bold text-gray-900">Item Master</h1>
             <p className="text-gray-600 mt-1">Manage items and variations</p>
           </div>
-          <button
-            onClick={() => setIsModalOpen(true)}
-            className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg font-medium"
-          >
-            <Plus size={20} /> Add Item
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setIsModalOpen(true)}
+              className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg font-medium"
+            >
+              <Plus size={20} /> Add Item
+            </button>
+            <button
+              onClick={() => fileInputRef.current?.click()}
+              className="flex items-center gap-2 bg-gray-100 hover:bg-gray-200 text-gray-800 px-4 py-2 rounded-lg font-medium"
+            >
+              <Upload size={18} /> Upload
+            </button>
+            <input ref={fileInputRef} type="file" accept=".csv,.xlsx,.xls" className="hidden" onChange={(e) => handleFileSelect(e)} />
+          </div>
         </div>
 
         {/* Table */}
@@ -105,13 +135,10 @@ export default function ItemMaster() {
                       Item Name
                     </th>
                     <th className="px-6 py-3 text-left text-sm font-semibold text-gray-900">
-                      Group
+                      Item Type
                     </th>
                     <th className="px-6 py-3 text-left text-sm font-semibold text-gray-900">
                       Category
-                    </th>
-                    <th className="px-6 py-3 text-left text-sm font-semibold text-gray-900">
-                      Base Price
                     </th>
                     <th className="px-6 py-3 text-left text-sm font-semibold text-gray-900">
                       SAP Code Count
@@ -121,21 +148,22 @@ export default function ItemMaster() {
                     </th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-gray-200">
-                  {items.map((item) => (
-                    <ItemRow
-                      key={item._id}
-                      item={item}
-                      isExpanded={expandedItemId === item._id}
-                      onToggleExpand={() =>
-                        setExpandedItemId(
-                          expandedItemId === item._id ? null : item._id
-                        )
-                      }
-                      onEdit={handleEditItem}
-                    />
-                  ))}
-                </tbody>
+                                <tbody className="divide-y divide-gray-200">
+                                  {items.map((item) => (
+                                    <ItemRow
+                                      key={item._id}
+                                      item={item}
+                                      isExpanded={expandedItemId === item._id}
+                                      onToggleExpand={() =>
+                                        setExpandedItemId(
+                                          expandedItemId === item._id ? null : item._id
+                                        )
+                                      }
+                                      onEdit={handleEditItem}
+                                      onDelete={handleDeleteItem}
+                                    />
+                                  ))}
+                                </tbody>
               </table>
             </div>
           )}
@@ -192,22 +220,26 @@ interface ItemRowProps {
   isExpanded: boolean;
   onToggleExpand: () => void;
   onEdit: (item: ItemWithVariationsResponse) => void;
+  onDelete: (itemId: string, itemName: string) => void;
 }
 
-function ItemRow({ item, isExpanded, onToggleExpand, onEdit }: ItemRowProps) {
+function ItemRow({ item, isExpanded, onToggleExpand, onEdit, onDelete }: ItemRowProps) {
   return (
     <>
       <tr className="hover:bg-gray-50 transition-colors">
         <td className="px-6 py-4 text-sm font-semibold text-gray-900">
           {item.itemId}
         </td>
-        <td className="px-6 py-4 text-sm text-gray-900">{item.name}</td>
-        <td className="px-6 py-4 text-sm text-gray-600">{item.groupName}</td>
-        <td className="px-6 py-4 text-sm text-gray-600">
-          {item.categoryId || '-'}
+        <td className="px-6 py-4 text-sm text-gray-900">
+          <Link to={`/items/${item.itemId}`} className="text-blue-600 hover:underline">{item.name}</Link>
         </td>
-        <td className="px-6 py-4 text-sm text-gray-900 font-medium">
-          ₹{item.basePrice.toFixed(2)}
+        <td className="px-6 py-4 text-sm text-gray-600">
+          <span className="inline-block px-3 py-1 rounded-full bg-blue-100 text-blue-800 text-xs font-semibold">
+            {(item as any).itemType || 'N/A'}
+          </span>
+        </td>
+        <td className="px-6 py-4 text-sm text-gray-600">
+          {item.groupName || '-'}
         </td>
         <td className="px-6 py-4 text-sm text-gray-900 font-semibold">
           {item.sapCodeCount}
@@ -219,6 +251,12 @@ function ItemRow({ item, isExpanded, onToggleExpand, onEdit }: ItemRowProps) {
               className="inline-flex items-center gap-1 text-green-600 hover:text-green-700 font-medium"
             >
               <Edit size={16} /> Edit
+            </button>
+            <button
+              onClick={() => onDelete(item.itemId, item.name)}
+              className="inline-flex items-center gap-1 text-red-600 hover:text-red-700 font-medium"
+            >
+              <Trash2 size={16} /> Delete
             </button>
             <button
               onClick={onToggleExpand}
@@ -239,30 +277,19 @@ function ItemRow({ item, isExpanded, onToggleExpand, onEdit }: ItemRowProps) {
         <tr className="bg-gray-50">
           <td colSpan={7} className="px-6 py-4">
             <div className="space-y-3">
+              <p className="font-semibold text-sm text-gray-900">Item Type: <span className="text-blue-600">{(item as any).itemType || 'N/A'}</span></p>
               <p className="font-semibold text-sm text-gray-900">Variations:</p>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {item.variations.map((variation, idx) => (
+                {item.variations.map((variation: any, idx: number) => (
                   <div
                     key={idx}
                     className="bg-white border border-gray-200 rounded-lg p-4"
                   >
                     <div className="grid grid-cols-2 gap-2 text-sm">
                       <div>
-                        <p className="text-gray-600">Variation</p>
+                        <p className="text-gray-600">Weight</p>
                         <p className="font-medium text-gray-900">
-                          {variation.variationName}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-gray-600">Area</p>
-                        <p className="font-medium text-gray-900">
-                          {variation.areaType.replace('_', ' ')}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-gray-600">Price</p>
-                        <p className="font-medium text-gray-900">
-                          ₹{variation.price.toFixed(2)}
+                          {variation.weight} {variation.unit}
                         </p>
                       </div>
                       <div>

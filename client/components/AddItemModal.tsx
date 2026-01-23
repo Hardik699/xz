@@ -5,9 +5,8 @@ import { CreateItemRequest } from '@shared/api';
 
 interface VariationInput {
   id: string;
-  variationName: string;
-  areaType: 'DINE_IN' | 'ONLINE' | 'PARCEL';
-  price: string;
+  weight: string;
+  unit: 'gms' | 'kg';
   sapCode: string;
 }
 
@@ -27,9 +26,9 @@ export default function AddItemModal({
   const { categories, fetchCategories } = useCategories();
   const [itemName, setItemName] = useState('');
   const [categoryName, setCategoryName] = useState('');
-  const [basePrice, setBasePrice] = useState('');
+  const [itemType, setItemType] = useState<'Namkeen' | 'Sweet' | 'Food'>('Namkeen');
   const [variations, setVariations] = useState<VariationInput[]>([
-    { id: '1', variationName: '', areaType: 'DINE_IN', price: '', sapCode: '' },
+    { id: '1', weight: '', unit: 'gms', sapCode: '' },
   ]);
   const [error, setError] = useState<string | null>(null);
 
@@ -40,9 +39,8 @@ export default function AddItemModal({
       ...variations,
       {
         id: Date.now().toString(),
-        variationName: '',
-        areaType: 'DINE_IN',
-        price: '',
+        weight: '',
+        unit: 'gms',
         sapCode: '',
       },
     ]);
@@ -73,37 +71,37 @@ export default function AddItemModal({
       setError('Category is required');
       return;
     }
-    if (!basePrice || parseFloat(basePrice) <= 0) {
-      setError('Base price must be greater than 0');
+    if (!itemType) {
+      setError('Item Type is required');
       return;
     }
 
     // Validate variations
+    const sapCodes = new Set<string>();
     for (const variation of variations) {
-      if (!variation.variationName.trim()) {
-        setError('All variation names are required');
-        return;
-      }
-      if (!variation.price || parseFloat(variation.price) <= 0) {
-        setError('All variation prices must be greater than 0');
+      if (!variation.weight || parseFloat(variation.weight) <= 0) {
+        setError('All weights must be valid positive numbers');
         return;
       }
       if (!variation.sapCode.trim()) {
         setError('All SAP codes are required');
         return;
       }
+      if (sapCodes.has(variation.sapCode.trim())) {
+        setError('SAP codes must be unique');
+        return;
+      }
+      sapCodes.add(variation.sapCode.trim());
     }
-
 
     try {
       const requestData: CreateItemRequest = {
         name: itemName.trim(),
         categoryName: categoryName.trim(),
-        basePrice: parseFloat(basePrice),
+        itemType,
         variations: variations.map((v) => ({
-          variationName: v.variationName.trim(),
-          areaType: v.areaType,
-          price: parseFloat(v.price),
+          weight: parseFloat(v.weight),
+          unit: v.unit,
           sapCode: v.sapCode.trim(),
         })),
       };
@@ -118,9 +116,9 @@ export default function AddItemModal({
   const handleClose = () => {
     setItemName('');
     setCategoryName('');
-    setBasePrice('');
+    setItemType('Namkeen');
     setVariations([
-      { id: '1', variationName: '', areaType: 'DINE_IN', price: '', sapCode: '' },
+      { id: '1', weight: '', unit: 'gms', sapCode: '' },
     ]);
     setError(null);
     onClose();
@@ -156,7 +154,7 @@ export default function AddItemModal({
                 type="text"
                 value={itemName}
                 onChange={(e) => setItemName(e.target.value)}
-                placeholder="e.g., Biryani"
+                placeholder="e.g., Fulwadi"
                 className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
@@ -190,16 +188,17 @@ export default function AddItemModal({
 
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-2">
-                Base Price
+                Item Type <span className="text-red-500">*</span>
               </label>
-              <input
-                type="number"
-                value={basePrice}
-                onChange={(e) => setBasePrice(e.target.value)}
-                placeholder="0.00"
-                step="0.01"
+              <select
+                value={itemType}
+                onChange={(e) => setItemType(e.target.value as any)}
                 className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
-              />
+              >
+                <option value="Namkeen">Namkeen</option>
+                <option value="Sweet">Sweet</option>
+                <option value="Food">Food</option>
+              </select>
             </div>
 
             <div>
@@ -237,53 +236,57 @@ export default function AddItemModal({
                       )}
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      <input
-                        type="text"
-                        placeholder="Variation name (e.g., Regular)"
-                        value={variation.variationName}
-                        onChange={(e) =>
-                          updateVariation(variation.id, 'variationName', e.target.value)
-                        }
-                        className="px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
-                      />
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <div>
+                        <label className="block text-xs font-medium text-gray-600 mb-1">
+                          Weight
+                        </label>
+                        <input
+                          type="number"
+                          placeholder="e.g., 200"
+                          value={variation.weight}
+                          onChange={(e) =>
+                            updateVariation(variation.id, 'weight', e.target.value)
+                          }
+                          step="0.01"
+                          className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                      </div>
 
-                      <select
-                        value={variation.areaType}
-                        onChange={(e) =>
-                          updateVariation(
-                            variation.id,
-                            'areaType',
-                            e.target.value as any
-                          )
-                        }
-                        className="px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
-                      >
-                        <option value="DINE_IN">Dining</option>
-                        <option value="ONLINE">Online</option>
-                        <option value="PARCEL">Parcel</option>
-                      </select>
+                      <div>
+                        <label className="block text-xs font-medium text-gray-600 mb-1">
+                          Unit
+                        </label>
+                        <select
+                          value={variation.unit}
+                          onChange={(e) =>
+                            updateVariation(
+                              variation.id,
+                              'unit',
+                              e.target.value as any
+                            )
+                          }
+                          className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        >
+                          <option value="gms">gms</option>
+                          <option value="kg">kg</option>
+                        </select>
+                      </div>
 
-                      <input
-                        type="number"
-                        placeholder="Price"
-                        value={variation.price}
-                        onChange={(e) =>
-                          updateVariation(variation.id, 'price', e.target.value)
-                        }
-                        step="0.01"
-                        className="px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
-                      />
-
-                      <input
-                        type="text"
-                        placeholder="SAP Code"
-                        value={variation.sapCode}
-                        onChange={(e) =>
-                          updateVariation(variation.id, 'sapCode', e.target.value)
-                        }
-                        className="px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
-                      />
+                      <div>
+                        <label className="block text-xs font-medium text-gray-600 mb-1">
+                          SAP Code
+                        </label>
+                        <input
+                          type="text"
+                          placeholder="e.g., SAP001"
+                          value={variation.sapCode}
+                          onChange={(e) =>
+                            updateVariation(variation.id, 'sapCode', e.target.value)
+                          }
+                          className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                      </div>
                     </div>
                   </div>
                 ))}

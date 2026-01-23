@@ -95,6 +95,51 @@ export function useItems() {
     [fetchItems]
   );
 
+  const deleteItem = useCallback(
+    async (itemId: string) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const response = await fetch(`/api/items/${itemId}`, {
+          method: 'DELETE',
+        });
+
+        if (!response.ok) {
+          const errorData = await response.json();
+          throw new Error(errorData.error || 'Failed to delete item');
+        }
+
+        await fetchItems();
+      } catch (err) {
+        const errorMsg = err instanceof Error ? err.message : 'Unknown error';
+        setError(errorMsg);
+        throw err;
+      } finally {
+        setLoading(false);
+      }
+    },
+    [fetchItems]
+  );
+
+    const getItem = useCallback(async (itemId: string) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const response = await fetch(`/api/items/${itemId}`);
+        if (!response.ok) {
+          throw new Error('Failed to fetch item');
+        }
+        const data = await response.json();
+        return data as ItemWithVariationsResponse;
+      } catch (err) {
+        const errorMsg = err instanceof Error ? err.message : 'Unknown error';
+        setError(errorMsg);
+        throw err;
+      } finally {
+        setLoading(false);
+      }
+    }, []);
+
   return {
     items,
     loading,
@@ -102,5 +147,7 @@ export function useItems() {
     fetchItems,
     createItem,
     updateItem,
+    deleteItem,
+    getItem,
   };
 }

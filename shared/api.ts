@@ -16,31 +16,42 @@ export interface Item {
   categoryId: string;
   groupName: string;
   basePrice: number;
+  itemType: 'Namkeen' | 'Sweet' | 'Food';
 }
 
 export interface Variation {
   _id?: string;
   itemId: string;
-  variationName: string;
-  areaType: 'DINE_IN' | 'ONLINE' | 'PARCEL';
-  price: number;
+  weight: number;
+  unit: 'gms' | 'kg';
   sapCode: string;
 }
 
 export interface SalesSummary {
   _id?: string;
   itemId: string;
-  dineInQty: number;
-  onlineQty: number;
+  itemName: string;
+  itemType: 'Namkeen' | 'Sweet' | 'Food';
+  weight: number;
+  unit: 'gms' | 'kg';
+  sapCode: string;
+  diningQty: number;
   parcelQty: number;
+  onlineQty: number;
   totalQty: number;
+  finalKg?: number;
 }
 
 export interface SalesLog {
   _id?: string;
   sapCode: string;
+  itemId: string;
+  itemName: string;
+  itemType: 'Namkeen' | 'Sweet' | 'Food';
+  weight: number;
+  unit: 'gms' | 'kg';
   qty: number;
-  areaType: 'DINE_IN' | 'ONLINE' | 'PARCEL';
+  area: 'Dining' | 'Parcel' | 'Swiggy' | 'Zomato';
   uploadedAt: Date;
 }
 
@@ -69,11 +80,10 @@ export interface ItemWithVariationsResponse {
 export interface CreateItemRequest {
   name: string;
   categoryName: string;
-  basePrice: number;
+  itemType: 'Namkeen' | 'Sweet' | 'Food';
   variations: {
-    variationName: string;
-    areaType: 'DINE_IN' | 'ONLINE' | 'PARCEL';
-    price: number;
+    weight: number;
+    unit: 'gms' | 'kg';
     sapCode: string;
   }[];
 }
@@ -91,12 +101,14 @@ export interface AllItemsResponse {
 
 export interface SalesReportRow {
   itemName: string;
-  groupName: string;
+  itemType: 'Namkeen' | 'Sweet' | 'Food';
   categoryName: string;
-  dineInQty: number;
-  onlineQty: number;
+  weight: number;
+  unit: 'gms' | 'kg';
+  diningQty: number;
   parcelQty: number;
-  totalQty: number;
+  onlineQty: number;
+  finalQtyOrKg: number;
 }
 
 export interface SalesReportResponse {

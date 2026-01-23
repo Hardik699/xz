@@ -2,20 +2,42 @@ import { useEffect, useRef, useState } from 'react';
 import { Upload, AlertCircle, CheckCircle2, Download, RotateCcw } from 'lucide-react';
 import { useSales } from '@/hooks/useSales';
 import { UploadSalesResponse } from '@shared/api';
+import * as XLSX from 'xlsx';
 
 export default function Sales() {
   const { report, loading, error, fetchReport, uploadSales } = useSales();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [processingRows, setProcessingRows] = useState(0);
+  const [totalRows, setTotalRows] = useState(0);
   const [uploadResult, setUploadResult] = useState<UploadSalesResponse | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [selectedArea, setSelectedArea] = useState<'all' | 'dineIn' | 'online' | 'parcel'>('all');
   const [isResetting, setIsResetting] = useState(false);
+  const progressIntervalRef = useRef<NodeJS.Timeout>();
 
   useEffect(() => {
     fetchReport();
   }, []);
+
+  // Poll for processing progress
+  const pollProgress = async () => {
+    try {
+      const res = await fetch('/api/sales/progress');
+      const data = await res.json();
+      setProcessingRows(data.currentRow);
+      setTotalRows(data.totalRows);
+      
+      if (!data.isProcessing) {
+        if (progressIntervalRef.current) {
+          clearInterval(progressIntervalRef.current);
+        }
+      }
+    } catch (err) {
+      // Silent fail for polling
+    }
+  };
 
   const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -30,12 +52,19 @@ export default function Sales() {
 
     setIsUploading(true);
     setUploadProgress(0);
+    setProcessingRows(0);
+    setTotalRows(0);
     setUploadError(null);
     setUploadResult(null);
 
     try {
       const result = await uploadSales(file, (progress) => {
         setUploadProgress(progress);
+        
+        // Start polling for row progress once file is uploaded (progress >= 100)
+        if (progress >= 100 && !progressIntervalRef.current) {
+          progressIntervalRef.current = setInterval(pollProgress, 500);
+        }
       });
 
       setUploadResult(result);
@@ -50,6 +79,10 @@ export default function Sales() {
     } finally {
       setIsUploading(false);
       setUploadProgress(0);
+      setProcessingRows(0);
+      if (progressIntervalRef.current) {
+        clearInterval(progressIntervalRef.current);
+      }
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
       }
@@ -57,40 +90,96 @@ export default function Sales() {
   };
 
   const handleDownloadSalesData = () => {
-    // Convert report data to CSV
-    const headers = ['Item Name', 'Group', 'Category', 'Dining', 'Online', 'Parcel', 'Total'];
-    const csvContent = [
-      headers.join(','),
-      ...report.map(row => [
-        `"${row.itemName}"`,
-        `"${row.groupName}"`,
-        `"${row.categoryName}"`,
-        row.dineInQty,
-        row.onlineQty || 0,
-        row.parcelQty,
-        row.totalQty,
-      ].join(',')),
-      '',
-      'TOTAL,' + [
-        '',
-        '',
-        totalDineIn,
-        totalOnline,
-        totalParcel,
-        totalQty,
-      ].join(','),
-    ].join('\n');
+    // Create a proper Excel file with merged cells
+    const headers = ['Item Name', 'Item Type', 'Variation (Weight)', 'Category', 'Dining', 'Parcel', 'Online', 'Final Qty/KG'];
+    
+    // Build grouped data rows and track merge ranges, inserting a subtotal row per item
+    const dataRows: any[] = [];
+    const mergedCells: any[] = [];
+    // Group report rows by item
+    const groups: Array<{ itemName: string; itemType: string; categoryName: string; variations: any[] }> = [];
+    const itemMap = new Map<string, any[]>();
+    for (const r of report) {
+      if (!itemMap.has(r.itemName)) itemMap.set(r.itemName, []);
+      itemMap.get(r.itemName)!.push(r);
+    }
+    for (const [itemName, variations] of itemMap) {
+      groups.push({ itemName, itemType: variations[0].itemType, categoryName: variations[0].categoryName, variations });
+    }
 
-    // Create blob and download
-    const blob = new Blob([csvContent], { type: 'text/csv' });
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `sales-report-${new Date().toISOString().split('T')[0]}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    window.URL.revokeObjectURL(url);
+    // Compute per-item totals
+    const itemTotalsLocal = new Map<string, { dining: number; parcel: number; online: number; final: number }>();
+    for (const [itemName, variations] of itemMap) {
+      const tot = { dining: 0, parcel: 0, online: 0, final: 0 };
+      for (const v of variations) {
+        tot.dining += v.diningQty;
+        tot.parcel += v.parcelQty;
+        tot.online += v.onlineQty || 0;
+        tot.final += v.finalQtyOrKg;
+      }
+      itemTotalsLocal.set(itemName, tot);
+    }
+
+    let rowIndex = 1; // 1-indexed after header
+    for (const g of groups) {
+      const startRow = rowIndex;
+      for (const v of g.variations) {
+        dataRows.push([
+          v.itemName,
+          v.itemType,
+          `${v.weight} ${v.unit}`,
+          v.categoryName,
+          v.diningQty,
+          v.parcelQty,
+          v.onlineQty || 0,
+          v.itemType === 'Sweet' ? v.finalQtyOrKg.toFixed(2) : v.finalQtyOrKg,
+        ]);
+        rowIndex++;
+      }
+
+      const endRow = rowIndex - 1; // last variation row for this item
+      if (startRow <= endRow) {
+        mergedCells.push({ s: { r: startRow, c: 0 }, e: { r: endRow, c: 0 } });
+        mergedCells.push({ s: { r: startRow, c: 1 }, e: { r: endRow, c: 1 } });
+        mergedCells.push({ s: { r: startRow, c: 3 }, e: { r: endRow, c: 3 } });
+      }
+
+      // Add subtotal row for this item and merge first columns for the label
+      const subt = itemTotalsLocal.get(g.itemName)!;
+      const subtotalRow = rowIndex; // 1-indexed (after header)
+      // Put the subtotal label in the first column (top-left of merged A-D) so it is visible
+      dataRows.push([`Subtotal for ${g.itemName}`, '', '', '', subt.dining, subt.parcel, subt.online, subt.final]);
+      // Merge columns A-D (0..3) for the subtotal label row
+      mergedCells.push({ s: { r: subtotalRow, c: 0 }, e: { r: subtotalRow, c: 3 } });
+      rowIndex++;
+    }
+
+    // Add an empty row and grand totals
+    dataRows.push(['', '', '', '', '', '', '', '']);
+    dataRows.push(['TOTAL', '', '', '', totalDining, totalParcel, totalOnline, totalQty.toFixed(2)]);
+
+    // Create workbook
+    const ws = XLSX.utils.aoa_to_sheet([headers, ...dataRows]);
+    
+    // Apply merged cells
+    ws['!merges'] = mergedCells;
+    
+    // Set column widths
+    ws['!cols'] = [
+      { wch: 15 }, // Item Name
+      { wch: 12 }, // Item Type
+      { wch: 18 }, // Variation
+      { wch: 18 }, // Category
+      { wch: 10 }, // Dining
+      { wch: 10 }, // Parcel
+      { wch: 10 }, // Online
+      { wch: 12 }, // Final Qty/KG
+    ];
+
+    // Create workbook and export
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Sales Report');
+    XLSX.writeFile(wb, `sales-report-${new Date().toISOString().split('T')[0]}.xlsx`);
   };
 
   const handleResetSalesData = async () => {
@@ -119,24 +208,22 @@ export default function Sales() {
     }
   };
 
-  const getFilteredData = () => {
-    return report.map((row) => {
-      if (selectedArea === 'dineIn') {
-        return { ...row, totalQty: row.dineInQty };
-      } else if (selectedArea === 'online') {
-        return { ...row, totalQty: row.onlineQty || 0 };
-      } else if (selectedArea === 'parcel') {
-        return { ...row, totalQty: row.parcelQty };
-      }
-      return row;
-    });
-  };
-
-  const filteredReport = getFilteredData();
-  const totalQty = filteredReport.reduce((sum, row) => sum + row.totalQty, 0);
-  const totalDineIn = report.reduce((sum, row) => sum + row.dineInQty, 0);
-  const totalOnline = report.reduce((sum, row) => sum + (row.onlineQty || 0), 0);
+  const totalQty = report.reduce((sum, row) => sum + row.finalQtyOrKg, 0);
+  const totalDining = report.reduce((sum, row) => sum + row.diningQty, 0);
   const totalParcel = report.reduce((sum, row) => sum + row.parcelQty, 0);
+  const totalOnline = report.reduce((sum, row) => sum + row.onlineQty, 0);
+
+  // Compute per-item totals across all its variations
+  const itemTotals = new Map<string, { dining: number; parcel: number; online: number; final: number }>();
+  for (const r of report) {
+    const key = r.itemName;
+    const prev = itemTotals.get(key) || { dining: 0, parcel: 0, online: 0, final: 0 };
+    prev.dining += r.diningQty;
+    prev.parcel += r.parcelQty;
+    prev.online += r.onlineQty || 0;
+    prev.final += r.finalQtyOrKg;
+    itemTotals.set(key, prev);
+  }
 
   if (error && !report.length) {
     return (
@@ -217,12 +304,14 @@ export default function Sales() {
                 <span className="text-sm font-medium text-gray-900">
                   {uploadProgress < 100 ? (
                     <>Uploading file: <span className="font-bold text-blue-600">{uploadProgress}%</span></>
+                  ) : totalRows > 0 ? (
+                    <>Processing rows: <span className="font-bold text-green-600">{processingRows.toLocaleString()}/{totalRows.toLocaleString()}</span></>
                   ) : (
                     <>Processing rows<span className="animate-pulse">...</span></>
                   )}
                 </span>
               </div>
-              <span className="text-sm font-bold text-blue-600">{uploadProgress}%</span>
+              <span className="text-sm font-bold text-blue-600">{uploadProgress < 100 ? uploadProgress : totalRows > 0 ? Math.round((processingRows / totalRows) * 100) : 100}%</span>
             </div>
 
             {/* Progress Bar */}
@@ -231,7 +320,7 @@ export default function Sales() {
                 className={`h-3 rounded-full transition-all duration-300 ${
                   uploadProgress < 100 ? 'bg-blue-600' : 'bg-green-600'
                 }`}
-                style={{ width: `${uploadProgress}%` }}
+                style={{ width: `${uploadProgress < 100 ? uploadProgress : (totalRows > 0 ? Math.round((processingRows / totalRows) * 100) : 100)}%` }}
               ></div>
             </div>
 
@@ -239,6 +328,8 @@ export default function Sales() {
             <div className="mt-3 text-xs text-gray-600">
               {uploadProgress < 100 ? (
                 'Uploading to server...'
+              ) : totalRows > 0 ? (
+                `Processing ${processingRows.toLocaleString()} of ${totalRows.toLocaleString()} rows...`
               ) : (
                 'Processing rows in database (this may take a moment for large files)...'
               )}
@@ -331,76 +422,6 @@ export default function Sales() {
           </div>
         )}
 
-        {/* Area Tabs */}
-        {report.length > 0 && (
-          <div className="mb-8">
-            <div className="flex gap-2 mb-6 border-b border-gray-200">
-              <button
-                onClick={() => setSelectedArea('all')}
-                className={`px-4 py-3 font-medium text-sm border-b-2 transition-colors ${
-                  selectedArea === 'all'
-                    ? 'border-blue-600 text-blue-600'
-                    : 'border-transparent text-gray-600 hover:text-gray-900'
-                }`}
-              >
-                All Areas
-              </button>
-              <button
-                onClick={() => setSelectedArea('dineIn')}
-                className={`px-4 py-3 font-medium text-sm border-b-2 transition-colors ${
-                  selectedArea === 'dineIn'
-                    ? 'border-blue-600 text-blue-600'
-                    : 'border-transparent text-gray-600 hover:text-gray-900'
-                }`}
-              >
-                Dining
-              </button>
-              <button
-                onClick={() => setSelectedArea('online')}
-                className={`px-4 py-3 font-medium text-sm border-b-2 transition-colors ${
-                  selectedArea === 'online'
-                    ? 'border-blue-600 text-blue-600'
-                    : 'border-transparent text-gray-600 hover:text-gray-900'
-                }`}
-              >
-                Online
-              </button>
-              <button
-                onClick={() => setSelectedArea('parcel')}
-                className={`px-4 py-3 font-medium text-sm border-b-2 transition-colors ${
-                  selectedArea === 'parcel'
-                    ? 'border-blue-600 text-blue-600'
-                    : 'border-transparent text-gray-600 hover:text-gray-900'
-                }`}
-              >
-                Parcel
-              </button>
-            </div>
-
-            {/* Statistics */}
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-              <div className="bg-white rounded-lg shadow p-6">
-                <p className="text-sm text-gray-600">
-                  {selectedArea === 'all' ? 'Total Quantity' : `${selectedArea === 'dineIn' ? 'Dining' : selectedArea === 'online' ? 'Online' : 'Parcel'} Quantity`}
-                </p>
-                <p className="text-3xl font-bold text-gray-900 mt-2">{totalQty}</p>
-              </div>
-              <div className="bg-white rounded-lg shadow p-6">
-                <p className="text-sm text-gray-600">Dining</p>
-                <p className="text-3xl font-bold text-blue-600 mt-2">{totalDineIn}</p>
-              </div>
-              <div className="bg-white rounded-lg shadow p-6">
-                <p className="text-sm text-gray-600">Online</p>
-                <p className="text-3xl font-bold text-green-600 mt-2">{totalOnline}</p>
-              </div>
-              <div className="bg-white rounded-lg shadow p-6">
-                <p className="text-sm text-gray-600">Parcel</p>
-                <p className="text-3xl font-bold text-purple-600 mt-2">{totalParcel}</p>
-              </div>
-            </div>
-          </div>
-        )}
-
         {/* Report Table */}
         <div className="bg-white rounded-lg shadow">
           {loading && !report.length ? (
@@ -423,72 +444,97 @@ export default function Sales() {
                       Item Name
                     </th>
                     <th className="px-6 py-3 text-left text-sm font-semibold text-gray-900">
-                      Group
+                      Item Type
+                    </th>
+                    <th className="px-6 py-3 text-left text-sm font-semibold text-gray-900">
+                      Variation (Weight)
                     </th>
                     <th className="px-6 py-3 text-left text-sm font-semibold text-gray-900">
                       Category
                     </th>
-                    {selectedArea === 'all' && (
-                      <>
-                        <th className="px-6 py-3 text-center text-sm font-semibold text-gray-900">
-                          Dining
-                        </th>
-                        <th className="px-6 py-3 text-center text-sm font-semibold text-gray-900">
-                          Online
-                        </th>
-                        <th className="px-6 py-3 text-center text-sm font-semibold text-gray-900">
-                          Parcel
-                        </th>
-                      </>
-                    )}
                     <th className="px-6 py-3 text-center text-sm font-semibold text-gray-900">
-                      Total
+                      Dining
+                    </th>
+                    <th className="px-6 py-3 text-center text-sm font-semibold text-gray-900">
+                      Parcel
+                    </th>
+                    <th className="px-6 py-3 text-center text-sm font-semibold text-gray-900">
+                      Online
+                    </th>
+                    <th className="px-6 py-3 text-center text-sm font-semibold text-gray-900">
+                      Final Qty/KG
                     </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-200">
-                  {filteredReport.map((row, idx) => (
-                    <tr key={idx} className="hover:bg-gray-50 transition-colors">
-                      <td className="px-6 py-4 text-sm font-medium text-gray-900">
-                        {row.itemName}
-                      </td>
-                      <td className="px-6 py-4 text-sm text-gray-600">{row.groupName}</td>
-                      <td className="px-6 py-4 text-sm text-gray-600">
-                        {row.categoryName}
-                      </td>
-                      {selectedArea === 'all' && (
-                        <>
-                          <td className="px-6 py-4 text-sm text-center text-gray-900 font-medium">
-                            {row.dineInQty}
+                  {report.map((row, idx) => {
+                    const isFirstOfItem = idx === 0 || report[idx - 1].itemName !== row.itemName;
+                    const isLastOfItem = idx === report.length - 1 || report[idx + 1].itemName !== row.itemName;
+                    const rowsForThisItem = report.filter((r) => r.itemName === row.itemName).length;
+                    const subtot = itemTotals.get(row.itemName)!;
+
+                    return (
+                      <>
+                        <tr key={idx} className="hover:bg-gray-50 transition-colors">
+                          {isFirstOfItem ? (
+                            <td className="px-6 py-4 text-sm font-medium text-gray-900" rowSpan={rowsForThisItem}>
+                              {row.itemName}
+                            </td>
+                          ) : null}
+                          {isFirstOfItem ? (
+                            <td className="px-6 py-4 text-sm text-gray-600" rowSpan={rowsForThisItem}>
+                              <span className="inline-block px-2 py-1 rounded-full bg-blue-100 text-blue-800 text-xs font-semibold">
+                                {row.itemType}
+                              </span>
+                            </td>
+                          ) : null}
+                          <td className="px-6 py-4 text-sm text-gray-600">
+                            {row.weight} {row.unit}
                           </td>
+                          {isFirstOfItem ? (
+                            <td className="px-6 py-4 text-sm text-gray-600" rowSpan={rowsForThisItem}>
+                              {row.categoryName}
+                            </td>
+                          ) : null}
                           <td className="px-6 py-4 text-sm text-center text-gray-900 font-medium">
-                            {row.onlineQty || 0}
+                            {row.diningQty}
                           </td>
                           <td className="px-6 py-4 text-sm text-center text-gray-900 font-medium">
                             {row.parcelQty}
                           </td>
-                        </>
-                      )}
-                      <td className="px-6 py-4 text-sm text-center text-gray-900 font-bold bg-gray-50">
-                        {row.totalQty}
-                      </td>
-                    </tr>
-                  ))}
+                          <td className="px-6 py-4 text-sm text-center text-gray-900 font-medium">
+                            {row.onlineQty}
+                          </td>
+                          <td className="px-6 py-4 text-sm text-center text-gray-900 font-bold bg-gray-50">
+                            {row.itemType === 'Sweet' ? row.finalQtyOrKg.toFixed(2) : row.finalQtyOrKg}
+                          </td>
+                        </tr>
+
+                        {isLastOfItem && (
+                          <tr key={`${idx}-subtotal`} className="bg-gray-50 font-semibold">
+                            <td colSpan={4} className="px-6 py-2 text-right text-sm text-gray-700">
+                              Subtotal for {row.itemName}
+                            </td>
+                            <td className="px-6 py-2 text-center text-sm text-gray-900">{subtot.dining}</td>
+                            <td className="px-6 py-2 text-center text-sm text-gray-900">{subtot.parcel}</td>
+                            <td className="px-6 py-2 text-center text-sm text-gray-900">{subtot.online}</td>
+                            <td className="px-6 py-2 text-center text-sm text-gray-900">{row.itemType === 'Sweet' ? subtot.final.toFixed(2) : subtot.final}</td>
+                          </tr>
+                        )}
+                      </>
+                    );
+                  })}
                 </tbody>
-                {filteredReport.length > 0 && (
+                {report.length > 0 && (
                   <tfoot className="bg-gray-100 font-semibold text-gray-900 border-t border-gray-200">
                     <tr>
-                      <td colSpan={3} className="px-6 py-3 text-sm">
+                      <td colSpan={4} className="px-6 py-3 text-sm text-right">
                         TOTAL
                       </td>
-                      {selectedArea === 'all' && (
-                        <>
-                          <td className="px-6 py-3 text-sm text-center">{totalDineIn}</td>
-                          <td className="px-6 py-3 text-sm text-center">{totalOnline}</td>
-                          <td className="px-6 py-3 text-sm text-center">{totalParcel}</td>
-                        </>
-                      )}
-                      <td className="px-6 py-3 text-sm text-center">{totalQty}</td>
+                      <td className="px-6 py-3 text-sm text-center">{totalDining.toFixed(2)}</td>
+                      <td className="px-6 py-3 text-sm text-center">{totalParcel.toFixed(2)}</td>
+                      <td className="px-6 py-3 text-sm text-center">{totalOnline.toFixed(2)}</td>
+                      <td className="px-6 py-3 text-sm text-center">{totalQty.toFixed(2)}</td>
                     </tr>
                   </tfoot>
                 )}

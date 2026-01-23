@@ -3,8 +3,18 @@ import { getDatabase, getConnectionError } from '../db';
 import { UploadSalesResponse, SalesReportResponse, SalesReportRow } from '@shared/api';
 import * as XLSX from 'xlsx';
 
+// Global state to track upload progress
+let uploadProgress = {
+  isProcessing: false,
+  currentRow: 0,
+  totalRows: 0,
+  startTime: 0,
+};
+
 export const handleUploadSales: RequestHandler = async (req, res) => {
   try {
+    console.log('🚀 Sales upload started');
+    
     const connectionError = getConnectionError();
     if (connectionError) {
       return res.status(503).json({
@@ -33,34 +43,52 @@ export const handleUploadSales: RequestHandler = async (req, res) => {
     const workbook = XLSX.read(fileBuffer, { type: 'buffer' });
     const worksheet = workbook.Sheets[workbook.SheetNames[0]];
     const rows = XLSX.utils.sheet_to_json(worksheet) as Record<string, any>[];
+    
+    // Initialize progress tracking
+    uploadProgress = {
+      isProcessing: true,
+      currentRow: 0,
+      totalRows: rows.length,
+      startTime: Date.now(),
+    };
+
+    console.log(`📊 Parsed ${rows.length} rows from file`);
+    if (rows.length > 0) {
+      console.log('📋 Column names:', Object.keys(rows[0]));
+      console.log('📝 First row data:', JSON.stringify(rows[0]));
+    }
 
     const variationsCollection = db.collection('variations');
+    const itemsCollection = db.collection('items');
     const salesCollection = db.collection('sales_summary');
     const logsCollection = db.collection('sales_logs');
 
-    // Helper function to find a column value by key (case-insensitive, handles various formats)
+    // Helper function to find a column value by key (case-insensitive, flexible)
     const findColumnValue = (row: Record<string, any>, ...possibleKeys: string[]): string => {
-      // First, try exact matches
+      // 1. Try exact key matches
       for (const key of possibleKeys) {
         if (key in row && row[key] !== null && row[key] !== undefined) {
-          return String(row[key]).trim();
+          const val = String(row[key]).trim();
+          if (val !== '') return val;
         }
       }
 
-      // Then try case-insensitive match
+      // 2. Try case-insensitive match
       const lowerKeys = possibleKeys.map(k => k.toLowerCase());
       for (const key in row) {
         if (lowerKeys.includes(key.toLowerCase()) && row[key] !== null && row[key] !== undefined) {
-          return String(row[key]).trim();
+          const val = String(row[key]).trim();
+          if (val !== '') return val;
         }
       }
 
-      // Try removing spaces and special characters
+      // 3. Try normalized match (remove spaces, underscores, dashes)
       const normalizedKeys = possibleKeys.map(k => k.toLowerCase().replace(/[\s_-]/g, ''));
       for (const key in row) {
         const normalized = key.toLowerCase().replace(/[\s_-]/g, '');
         if (normalizedKeys.includes(normalized) && row[key] !== null && row[key] !== undefined) {
-          return String(row[key]).trim();
+          const val = String(row[key]).trim();
+          if (val !== '') return val;
         }
       }
 
@@ -70,31 +98,70 @@ export const handleUploadSales: RequestHandler = async (req, res) => {
     const errors: Array<{ row: number; sapCode: string; reason: string }> = [];
     let processedRows = 0;
 
-    // Load all variations into memory for faster lookup
+    // Load all variations into memory with item data for faster lookup
     const allVariations = await variationsCollection.find({}).toArray();
-    const variationMap = new Map(
-      allVariations.map((v: any) => [v.sapCode, v])
-    );
+    const itemsMap = new Map();
+    for (const item of await itemsCollection.find({}).toArray()) {
+      itemsMap.set(item.itemId, item);
+    }
 
-    // Batch operations for faster processing
-    const updateOps: Array<{ itemId: string; updateField: string; qty: number }> = [];
-    const logOps: Array<{ sapCode: string; qty: number; areaType: string }> = [];
+    const variationMap = new Map();
+    for (const v of allVariations) {
+      const item = itemsMap.get(v.itemId);
+      variationMap.set(v.sapCode, { ...v, item });
+    }
+
+    // Structure to hold sales data before update
+    interface SalesUpdateRecord {
+      itemId: string;
+      itemName: string;
+      itemType: 'Namkeen' | 'Sweet' | 'Food';
+      sapCode: string;
+      weight: number;
+      unit: 'gms' | 'kg';
+      area: 'Dining' | 'Parcel' | 'Swiggy' | 'Zomato';
+      qty: number;
+    }
+
+    const salesUpdates: Map<string, SalesUpdateRecord[]> = new Map();
+    const logsToInsert: any[] = [];
+    const logInterval = Math.max(100, Math.floor(rows.length / 20)); // Log every 5% of progress
 
     for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
       const row = rows[rowIndex];
 
-      // Skip completely empty rows
+      // Update progress tracking
+      uploadProgress.currentRow = rowIndex + 1;
+      
+      // Progress logging every N rows
+      if (rowIndex % logInterval === 0 && rowIndex > 0) {
+        const elapsedSec = Math.round((Date.now() - uploadProgress.startTime) / 1000);
+        const rowsPerSec = rowIndex / elapsedSec;
+        const remainingSec = Math.round((rows.length - rowIndex) / rowsPerSec);
+        console.log(`⏳ Processing... ${rowIndex}/${rows.length} rows (${Math.round((rowIndex / rows.length) * 100)}%) - ETA: ${remainingSec}s`);
+      }
+
       if (!row || Object.keys(row).length === 0) {
         continue;
       }
 
-      const sapCode = findColumnValue(row, 'SAP Code', 'sapCode', 'SAPCode', 'sap_code', 'SAP_Code');
-      const qtyStr = findColumnValue(row, 'Quantity', 'qty', 'Qty', 'quantity', 'item_quantity', 'itemQuantity', 'item quantity');
-      const areaStr = findColumnValue(row, 'Area', 'area', 'Area Type', 'areaType', 'area_type');
+      // Debug: Log first row columns
+      if (rowIndex === 0) {
+        console.log('📋 CSV Columns found:', Object.keys(row));
+        console.log(`📊 Total rows to process: ${rows.length}`);
+      }
 
-      // Parse quantity - handle decimals and convert to int
+      const sapCode = findColumnValue(row, 'SAP Code', 'sapCode', 'SAPCode', 'sap_code', 'SAP_CODE', 'SAP');
+      const qtyStr = findColumnValue(row, 'Quantity', 'qty', 'Qty', 'QTY', 'quantity', 'QTY_SOLD', 'qty_sold', 'item_quantity', 'itemQuantity', 'Item Quantity');
+      const areaStr = findColumnValue(row, 'Area', 'area', 'AREA');
+
+      if (rowIndex === 0) {
+        console.log('🔍 Parsed values - SAP:', sapCode, '| QTY:', qtyStr, '| AREA:', areaStr);
+      }
+
       const qtyValue = qtyStr ? parseFloat(qtyStr) : null;
-      const qty = qtyValue !== null && !isNaN(qtyValue) ? Math.floor(qtyValue) : null;
+      // Preserve fractional quantities (do not floor) so weight calculations remain accurate
+      const qty = qtyValue !== null && !isNaN(qtyValue) ? qtyValue : null;
 
       if (!sapCode) {
         errors.push({
@@ -132,10 +199,9 @@ export const handleUploadSales: RequestHandler = async (req, res) => {
         continue;
       }
 
-      // Get variation from memory cache
-      const variation = variationMap.get(sapCode);
+      const variationData = variationMap.get(sapCode);
 
-      if (!variation) {
+      if (!variationData) {
         errors.push({
           row: rowIndex + 1,
           sapCode,
@@ -144,80 +210,133 @@ export const handleUploadSales: RequestHandler = async (req, res) => {
         continue;
       }
 
-      // Determine which field to increment based on area from CSV row
+      // Normalize area (accept common synonyms like 'home delivery', 'delivery', 'takeaway')
       const normalizedArea = areaStr.toLowerCase().trim();
-      let updateField = '';
-      let recordedAreaType = '';
+      let recordedArea: 'Dining' | 'Parcel' | 'Swiggy' | 'Zomato' = 'Dining';
 
-      if (normalizedArea === 'zomato' || normalizedArea === 'swiggy') {
-        updateField = 'onlineQty';
-        recordedAreaType = 'ONLINE';
-      } else if (normalizedArea === 'parcel') {
-        updateField = 'parcelQty';
-        recordedAreaType = 'PARCEL';
-      } else if (normalizedArea === 'dinig' || normalizedArea === 'dining' || normalizedArea === 'dine_in' || normalizedArea === 'dine in') {
-        updateField = 'dineInQty';
-        recordedAreaType = 'DINE_IN';
+      if (normalizedArea === 'zomato') {
+        recordedArea = 'Zomato';
+      } else if (normalizedArea === 'swiggy') {
+        recordedArea = 'Swiggy';
+      } else if (
+        normalizedArea === 'parcel' ||
+        normalizedArea.includes('parcel') ||
+        normalizedArea.includes('home') ||
+        normalizedArea.includes('delivery') ||
+        normalizedArea.includes('home delivery') ||
+        normalizedArea.includes('home_delivery') ||
+        normalizedArea.includes('home-delivery') ||
+        normalizedArea.includes('takeaway') ||
+        normalizedArea.includes('take away') ||
+        normalizedArea.includes('take-away')
+      ) {
+        // Map home delivery / delivery / takeaway to Parcel
+        recordedArea = 'Parcel';
+      } else if (
+        normalizedArea === 'dining' ||
+        normalizedArea === 'dine_in' ||
+        normalizedArea === 'dine in' ||
+        normalizedArea === 'dinig' ||
+        normalizedArea.includes('dine')
+      ) {
+        recordedArea = 'Dining';
       } else {
         errors.push({
           row: rowIndex + 1,
           sapCode,
-          reason: `Unknown area type: ${areaStr}. Expected: dining, zomato, swiggy, or parcel`,
+          reason: `Unknown area type: ${areaStr}. Expected: Dining, Parcel, Swiggy, or Zomato`,
         });
         continue;
       }
 
-      // Batch the operations
-      updateOps.push({
-        itemId: variation.itemId,
-        updateField,
-        qty,
-      });
-
-      logOps.push({
+      // Create sales update record
+      const salesRecord: SalesUpdateRecord = {
+        itemId: variationData.itemId,
+        itemName: variationData.item.name,
+        itemType: variationData.item.itemType,
         sapCode,
+        weight: variationData.weight,
+        unit: variationData.unit,
+        area: recordedArea,
         qty,
-        areaType: recordedAreaType,
+      };
+
+      const key = `${sapCode}`;
+      if (!salesUpdates.has(key)) {
+        salesUpdates.set(key, []);
+      }
+      salesUpdates.get(key)!.push(salesRecord);
+
+      logsToInsert.push({
+        sapCode,
+        itemId: variationData.itemId,
+        itemName: variationData.item.name,
+        itemType: variationData.item.itemType,
+        weight: variationData.weight,
+        unit: variationData.unit,
+        qty,
+        area: recordedArea,
+        uploadedAt: new Date(),
       });
 
       processedRows++;
     }
 
-    // Execute batch updates
-    if (updateOps.length > 0) {
-      const itemQtyMap = new Map<string, { [key: string]: number }>();
+    // Update sales collection with area-wise tracking (per variation/SAP code)
+    if (salesUpdates.size > 0) {
+      const bulkOps: any[] = [];
 
-      for (const op of updateOps) {
-        if (!itemQtyMap.has(op.itemId)) {
-          itemQtyMap.set(op.itemId, { dineInQty: 0, onlineQty: 0, parcelQty: 0, totalQty: 0 });
+      for (const [sapCode, records] of salesUpdates) {
+        // Group by area and calculate totals
+        const areaQty = {
+          'Dining': 0,
+          'Parcel': 0,
+          'Swiggy': 0,
+          'Zomato': 0,
+        };
+
+        for (const record of records) {
+          areaQty[record.area] += record.qty;
         }
-        const qty = itemQtyMap.get(op.itemId)!;
-        qty[op.updateField as any] = (qty[op.updateField as any] || 0) + op.qty;
-        qty.totalQty += op.qty;
+
+        const firstRecord = records[0];
+
+        bulkOps.push({
+          updateOne: {
+            filter: { sapCode },
+            update: {
+              $inc: {
+                diningQty: areaQty.Dining,
+                parcelQty: areaQty.Parcel,
+                swiggyQty: areaQty.Swiggy,
+                zomatoQty: areaQty.Zomato,
+                totalQty: areaQty.Dining + areaQty.Parcel + areaQty.Swiggy + areaQty.Zomato,
+              },
+              $set: {
+                itemId: firstRecord.itemId,
+                itemName: firstRecord.itemName,
+                itemType: firstRecord.itemType,
+                sapCode: firstRecord.sapCode,
+                weight: firstRecord.weight,
+                unit: firstRecord.unit,
+              },
+            },
+            upsert: true,
+          },
+        });
       }
 
-      // Update all items in one batch
-      const bulkWriteOps = Array.from(itemQtyMap.entries()).map(([itemId, qtyUpdates]) => ({
-        updateOne: {
-          filter: { itemId },
-          update: { $inc: qtyUpdates },
-          upsert: true,
-        },
-      }));
-
-      if (bulkWriteOps.length > 0) {
-        await salesCollection.bulkWrite(bulkWriteOps as any);
+      if (bulkOps.length > 0) {
+        await salesCollection.bulkWrite(bulkOps);
       }
     }
 
     // Batch insert logs
-    if (logOps.length > 0) {
-      const logsWithTimestamp = logOps.map((op) => ({
-        ...op,
-        uploadedAt: new Date(),
-      }));
-      await logsCollection.insertMany(logsWithTimestamp);
+    if (logsToInsert.length > 0) {
+      await logsCollection.insertMany(logsToInsert);
     }
+
+    console.log(`✅ Upload completed! Processed: ${processedRows} | Skipped: ${errors.length} | Success Rate: ${((processedRows / rows.length) * 100).toFixed(2)}%`);
 
     const response: UploadSalesResponse = {
       success: errors.length === 0 || processedRows > 0,
@@ -228,7 +347,7 @@ export const handleUploadSales: RequestHandler = async (req, res) => {
 
     res.json(response);
   } catch (error) {
-    console.error('Error uploading sales:', error);
+    console.error('💥 Error uploading sales:', error);
     const errorMsg = error instanceof Error ? error.message : 'Failed to upload sales';
     return res.status(500).json({
       success: false,
@@ -251,33 +370,56 @@ export const handleGetSalesReport: RequestHandler = async (_req, res) => {
     }
 
     const db = getDatabase();
+    const salesCollection = db.collection('sales_summary');
+    const variationsCollection = db.collection('variations');
     const itemsCollection = db.collection('items');
     const categoriesCollection = db.collection('categories');
-    const salesCollection = db.collection('sales_summary');
 
     const salesSummaries = await salesCollection.find({}).toArray();
 
-    const report: SalesReportRow[] = await Promise.all(
-      salesSummaries.map(async (sales: any) => {
-        const item = await itemsCollection.findOne({ itemId: sales.itemId });
-        const category = await categoriesCollection.findOne({ _id: item?.categoryId });
+    const report: SalesReportRow[] = [];
 
-        return {
-          itemName: item?.name || 'Unknown',
-          groupName: item?.groupName || 'Unknown',
-          categoryName: category?.name || 'Unknown',
-          dineInQty: sales.dineInQty || 0,
-          onlineQty: sales.onlineQty || 0,
-          parcelQty: sales.parcelQty || 0,
-          totalQty: sales.totalQty || 0,
-        };
-      })
-    );
+    for (const sales of salesSummaries) {
+      const item = await itemsCollection.findOne({ itemId: sales.itemId });
+      if (!item) continue;
+
+      const category = await categoriesCollection.findOne({ _id: item.categoryId });
+
+      // Get the specific variation by sapCode
+      const variation = await variationsCollection.findOne({ sapCode: sales.sapCode });
+      if (!variation) continue;
+
+      // For this variation, create a report row
+      let finalQtyOrKg = 0;
+
+      // Case-wise calculation logic
+      if (item.itemType === 'Sweet') {
+        // Convert to KG: (weight_in_grams * qty) / 1000
+        const weightInGrams = variation.unit === 'kg' ? variation.weight * 1000 : variation.weight;
+        const totalQty = (sales.diningQty || 0) + (sales.parcelQty || 0) + (sales.swiggyQty || 0) + (sales.zomatoQty || 0);
+        finalQtyOrKg = (weightInGrams * totalQty) / 1000;
+      } else {
+        // Namkeen & Food: No conversion, show qty
+        finalQtyOrKg = (sales.diningQty || 0) + (sales.parcelQty || 0) + (sales.swiggyQty || 0) + (sales.zomatoQty || 0);
+      }
+
+      report.push({
+        itemName: item.name,
+        itemType: item.itemType,
+        categoryName: category?.name || 'Unknown',
+        weight: variation.weight,
+        unit: variation.unit,
+        diningQty: sales.diningQty || 0,
+        parcelQty: sales.parcelQty || 0,
+        onlineQty: (sales.swiggyQty || 0) + (sales.zomatoQty || 0),
+        finalQtyOrKg: item.itemType === 'Sweet' ? Math.round(finalQtyOrKg * 100) / 100 : finalQtyOrKg,
+      });
+    }
 
     // Sort by item name
     report.sort((a, b) => a.itemName.localeCompare(b.itemName));
 
-    const totalQty = report.reduce((sum, row) => sum + row.totalQty, 0);
+    const totalQty = report.reduce((sum, row) => sum + row.finalQtyOrKg, 0);
 
     const response: SalesReportResponse = {
       report,
@@ -293,27 +435,33 @@ export const handleGetSalesReport: RequestHandler = async (_req, res) => {
   }
 };
 
+export const handleGetUploadProgress: RequestHandler = async (_req, res) => {
+  res.json({
+    isProcessing: uploadProgress.isProcessing,
+    currentRow: uploadProgress.currentRow,
+    totalRows: uploadProgress.totalRows,
+    percentage: uploadProgress.totalRows > 0 ? Math.round((uploadProgress.currentRow / uploadProgress.totalRows) * 100) : 0,
+  });
+};
 export const handleResetSalesData: RequestHandler = async (_req, res) => {
   try {
     const connectionError = getConnectionError();
     if (connectionError) {
-      res.status(503).json({
-        error: 'Database not connected: ' + connectionError.message,
-      });
+      res.status(503).json({ error: 'Database not connected: ' + connectionError.message });
       return;
     }
 
     const db = getDatabase();
     const salesCollection = db.collection('sales_summary');
+    const logsCollection = db.collection('sales_logs');
 
     // Clear all sales data
     await salesCollection.deleteMany({});
+    await logsCollection.deleteMany({});
 
     res.json({ success: true, message: 'Sales data has been reset' });
   } catch (error) {
     console.error('Error resetting sales data:', error);
-    res.status(500).json({
-      error: error instanceof Error ? error.message : 'Failed to reset sales data',
-    });
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to reset sales data' });
   }
 };

@@ -3,8 +3,8 @@ import express from "express";
 import cors from "cors";
 import { initializeDatabase } from "./db";
 import { handleCheckDatabaseStatus, handleGetCategories, handleCreateCategory } from "./routes/categories";
-import { handleGetAllItems, handleCreateItem, handleUpdateItem } from "./routes/items";
-import { handleUploadSales, handleGetSalesReport, handleResetSalesData } from "./routes/sales";
+import { handleGetAllItems, handleGetItem, handleCreateItem, handleUpdateItem, handleDeleteItem } from "./routes/items";
+import { handleUploadSales, handleGetSalesReport, handleResetSalesData, handleGetUploadProgress } from "./routes/sales";
 import multer from "multer";
 
 const upload = multer({ storage: multer.memoryStorage() });
@@ -45,12 +45,15 @@ export async function createServer() {
 
   // Item endpoints
   app.get("/api/items", handleGetAllItems);
+  app.get("/api/items/:itemId", handleGetItem);
   app.post("/api/items", handleCreateItem);
   app.put("/api/items/:itemId", handleUpdateItem);
+  app.delete("/api/items/:itemId", handleDeleteItem);
 
   // Sales endpoints
   app.post("/api/sales/upload", upload.single("file"), handleUploadSales);
   app.get("/api/sales/report", handleGetSalesReport);
+  app.get("/api/sales/progress", handleGetUploadProgress);
   app.post("/api/sales/reset", handleResetSalesData);
 
   // Demo endpoint
