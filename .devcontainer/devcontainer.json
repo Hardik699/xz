@@ -1,0 +1,15 @@
+{
+  "name": "Fusion Starter - Dev Container",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "workspaceFolder": "/workspace",
+  "remoteUser": "vscode",
+  "postCreateCommand": "bash -lc '.devcontainer/post-create.sh'",
+  "forwardPorts": [8080],
+  "customizations": {
+    "vscode": {
+      "extensions": ["esbenp.prettier-vscode"]
+    }
+  }
+}
